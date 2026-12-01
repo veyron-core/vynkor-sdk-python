@@ -51,6 +51,7 @@ import asyncio
 import time
 from typing import List, Optional
 
+from .errors import VynkorError, VynkorIoError
 from .vynkor_protocol_pb2 import (
     ActionRequest,
     ActionResponse,
@@ -185,16 +186,26 @@ async def serve_concurrent(client, jwt_token: str, handler: ConcurrentHandler) -
         except BaseException:
             pass
         raise
-    result = await run_concurrent_loop(client, handler)
     try:
-        await handler.on_shutdown()
-    except BaseException:
-        pass
-    return result
+        return await run_concurrent_loop(client, handler)
+    finally:
+        try:
+            await handler.on_shutdown()
+        except BaseException:
+            pass
+
+
+def _disconnected(cause: BaseException) -> VynkorError:
+    if isinstance(cause, VynkorError):
+        return cause
+    return VynkorIoError(f"kernel connection lost: {cause!r}")
 
 
 async def run_concurrent_loop(client, handler: ConcurrentHandler) -> None:
     """Drive the concurrent message loop to completion.
+
+    Returns on a kernel ``PluginShutdown``; raises :class:`VynkorError` when
+    the connection drops, so the plugin exits non-zero and is restarted.
 
     ``client`` is owned exclusively by this function — never shared behind
     a lock. Each loop iteration ``asyncio.wait`` s between two futures:
@@ -315,10 +326,11 @@ async def run_concurrent_loop(client, handler: ConcurrentHandler) -> None:
             finished, recv_task = recv_task, None
             try:
                 envelope = finished.result()
-            except BaseException:
-                # disconnect / EOF — flush queued responses, then exit
+            except Exception as e:
+                # Disconnect / EOF is an error, not a clean stop (exit 0 would
+                # tell the supervisor not to restart the plugin).
                 await _flush_queue()
-                break
+                raise _disconnected(e) from e
             if not await _handle(envelope):
                 await _flush_queue()
                 break
